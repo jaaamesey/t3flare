@@ -144,6 +144,12 @@ export interface ChangeRecord {
    * after, not after its expiry, which is a week out. Absent (a row from before): its expiry.
    */
   readonly applyingAt?: number;
+  /** Exact keys/items touched by this change (#366), e.g. `env:containerSize`, `env:var:FOO`, `ext:advisor`, `tool:web_search`, `skill:my-skill`. */
+  readonly touchedKeys?: ReadonlyArray<string>;
+  /** Canonical before-values (or HMAC fingerprints for secrets; never plaintext secrets) for each key in `touchedKeys` (#366). */
+  readonly beforeSnapshots?: Readonly<Record<string, unknown>>;
+  /** Canonical proposed values (or HMAC fingerprints for secrets; never plaintext secrets) for each key in `touchedKeys` (#366). */
+  readonly proposedSnapshots?: Readonly<Record<string, unknown>>;
   readonly state: ChangeState;
   /** `cut`: a `native` stream the client ended unanswered withdrew it (plan D12). */
   readonly closed?: {
@@ -152,6 +158,9 @@ export interface ChangeRecord {
     readonly revision?: number;
     readonly error?: string;
     readonly cut?: true;
+    readonly rebased?: true;
+    readonly rebasedFrom?: number;
+    readonly appliedOver?: true;
   };
 }
 
@@ -309,6 +318,9 @@ export const closedLine = (record: ChangeRecord): Record<string, unknown> => ({
   ...(record.closed?.revision === undefined ? {} : { revision: record.closed.revision }),
   ...(record.closed?.error === undefined ? {} : { error: scrubUrls(record.closed.error) }),
   ...(record.closed?.cut === true ? { cut: true } : {}),
+  ...(record.closed?.rebased === true ? { rebased: true } : {}),
+  ...(record.closed?.rebasedFrom === undefined ? {} : { rebasedFrom: record.closed.rebasedFrom }),
+  ...(record.closed?.appliedOver === true ? { appliedOver: true } : {}),
 });
 
 /** How the changes table runs: its clock, its log, how long an asked change waits, and the Settings server's limits. */
