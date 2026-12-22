@@ -351,7 +351,12 @@ export default Alchemy.Stack(
       // turns continue from their Sessions. The agents Worker keeps the default: its Sessions finish in-flight work first.
       codeUpdateStrategy: { mode: "immediate" },
       // A stage with a domain is served there only (no workers.dev URL, no version preview URLs).
-      ...(domain === "" ? {} : { domain, workersDev: false }),
+      // prod without one is served at workers.dev, with no version preview URLs.
+      ...(domain === ""
+        ? stage === "prod"
+          ? { workersDev: { enabled: true, previewsEnabled: false } }
+          : {}
+        : { domain, workersDev: false }),
       env: {
         ENVIRONMENT: Cloudflare.DurableObject("EnvironmentDO", { className: "EnvironmentDO" }),
         T3_BOOTSTRAP_TOKEN: Config.Redacted("T3_BOOTSTRAP_TOKEN"),

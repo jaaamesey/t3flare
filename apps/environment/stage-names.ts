@@ -3,7 +3,8 @@
 
 /** The Workers, the stand-in tunnel and the auth rate-limit rule of `stage`. */
 export const stageNames = (stage: string) => ({
-  environment: `t3flare-environment-${stage}`,
+  // prod is served at workers.dev in this Deployment, so its Worker is named for its host: t3.<subdomain>.workers.dev.
+  environment: stage === "prod" ? "t3" : `t3flare-environment-${stage}`,
   agents: `t3flare-agents-${stage}`,
   codemode: `t3flare-codemode-${stage}`,
   mcp: `t3flare-mcp-${stage}`,

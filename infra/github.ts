@@ -83,11 +83,9 @@ const STAGE_DEPLOY_PERMISSIONS = [
   ACCESS_SERVICE_TOKENS_WRITE,
 ] as const;
 
-/** The Deployment settings this run needs (docs/deploy.md), every one required. */
+/** The Deployment settings this run needs (docs/deploy.md); prod's domain and its zone are optional, and go together. */
 const SETTINGS = [
   "GITHUB_REPOSITORY",
-  "T3FLARE_DOMAIN",
-  "T3FLARE_DOMAIN_ZONE_ID",
   "T3FLARE_ACCESS_TEAM_DOMAIN",
   "T3FLARE_WORKERS_DEV_SUBDOMAIN",
   "T3FLARE_T3_TRACK",
@@ -119,15 +117,19 @@ export default Alchemy.Stack(
     if (!settings.ok) return yield* Effect.die(new Error(settings.error));
     const updateRepo = optionalSetting(process.env, "T3FLARE_UPDATE_REPO");
     if (!updateRepo.ok) return yield* Effect.die(new Error(updateRepo.error));
-    const {
-      GITHUB_REPOSITORY,
-      T3FLARE_DOMAIN: prodDomain,
-      // The zone prod's custom domain is in (apps/environment/alchemy.run.ts reads the domain as T3FLARE_DOMAIN). Attaching
-      // a Workers Custom Domain needs zone permissions the other stages do not: Zone Read (alchemy looks the zone up by
-      // name) and Workers Routes Write ("Worker domains and routes"), on this zone only, for the prod token only. Zone WAF
-      // Write: the rate limit on t3's auth routes (the zone's `http_ratelimit` phase, ADR-0010).
-      T3FLARE_DOMAIN_ZONE_ID: prodDomainZoneId,
-    } = settings.value;
+    const domain = optionalSetting(process.env, "T3FLARE_DOMAIN");
+    if (!domain.ok) return yield* Effect.die(new Error(domain.error));
+    const zone = optionalSetting(process.env, "T3FLARE_DOMAIN_ZONE_ID");
+    if (!zone.ok) return yield* Effect.die(new Error(zone.error));
+    if ((domain.value === undefined) !== (zone.value === undefined))
+      return yield* Effect.die(new Error("t3flare: set both T3FLARE_DOMAIN and T3FLARE_DOMAIN_ZONE_ID, or neither"));
+    const prodDomain = domain.value;
+    // The zone prod's custom domain is in (apps/environment/alchemy.run.ts reads the domain as T3FLARE_DOMAIN). Attaching
+    // a Workers Custom Domain needs zone permissions the other stages do not: Zone Read (alchemy looks the zone up by
+    // name) and Workers Routes Write ("Worker domains and routes"), on this zone only, for the prod token only. Zone WAF
+    // Write: the rate limit on t3's auth routes (the zone's `http_ratelimit` phase, ADR-0010).
+    const prodDomainZoneId = zone.value;
+    const { GITHUB_REPOSITORY } = settings.value;
 
     const [owner = "", repository = ""] = GITHUB_REPOSITORY.split("/");
     const repo = { owner, repository };
@@ -239,15 +241,19 @@ export default Alchemy.Stack(
           permissionGroups: [...STAGE_DEPLOY_PERMISSIONS],
           resources: { [`com.cloudflare.api.account.${accountId}`]: "*" },
         },
-        {
-          effect: "allow",
-          permissionGroups: ["Zone Read", "Workers Routes Write", "Zone WAF Write"],
-          resources: {
-            [`com.cloudflare.api.account.${accountId}`]: {
-              [`com.cloudflare.api.account.zone.${prodDomainZoneId}`]: "*",
-            },
-          },
-        },
+        ...(prodDomainZoneId === undefined
+          ? []
+          : [
+              {
+                effect: "allow" as const,
+                permissionGroups: ["Zone Read" as const, "Workers Routes Write" as const, "Zone WAF Write" as const],
+                resources: {
+                  [`com.cloudflare.api.account.${accountId}`]: {
+                    [`com.cloudflare.api.account.zone.${prodDomainZoneId}`]: "*",
+                  },
+                },
+              },
+            ]),
       ],
     });
 
@@ -279,12 +285,13 @@ export default Alchemy.Stack(
       name: "CLOUDFLARE_ACCOUNT_ID",
       value: accountId,
     });
-    yield* GitHub.Variable("ProdDomain", {
-      ...repo,
-      environment: prod,
-      name: "T3FLARE_DOMAIN",
-      value: prodDomain,
-    });
+    if (prodDomain !== undefined)
+      yield* GitHub.Variable("ProdDomain", {
+        ...repo,
+        environment: prod,
+        name: "T3FLARE_DOMAIN",
+        value: prodDomain,
+      });
     // prod's update target (in-app Updates, ADR-0037), when dev.env names one; deploy-prod.yml logs whether it is set.
     if (updateRepo.value === undefined)
       yield* Effect.logWarning(

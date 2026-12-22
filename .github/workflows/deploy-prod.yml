@@ -74,7 +74,7 @@ jobs:
     timeout-minutes: 45
     environment:
       name: ${{ inputs.stage || 'prod' }}
-      url: ${{ vars.T3FLARE_DOMAIN && format('https://{0}', vars.T3FLARE_DOMAIN) || format('https://t3flare-environment-{0}.{1}.workers.dev', inputs.stage || 'prod', vars.T3FLARE_WORKERS_DEV_SUBDOMAIN) }}
+      url: ${{ vars.T3FLARE_DOMAIN && format('https://{0}', vars.T3FLARE_DOMAIN) || format('https://{0}.{1}.workers.dev', (inputs.stage || 'prod') == 'prod' && 't3' || format('t3flare-environment-{0}', inputs.stage), vars.T3FLARE_WORKERS_DEV_SUBDOMAIN) }}
     env:
       STAGE: ${{ inputs.stage || 'prod' }}
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}

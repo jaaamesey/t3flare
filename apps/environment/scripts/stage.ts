@@ -191,11 +191,6 @@ switch (command) {
         console.error("t3flare: prod deploys only from a clean checkout of main");
         process.exit(2);
       }
-      // prod is served at its custom domain (alchemy.run.ts); a deploy without it would drop that host from Access.
-      if (!process.env.T3FLARE_DOMAIN) {
-        console.error("t3flare: set T3FLARE_DOMAIN (prod's custom domain) to deploy prod");
-        process.exit(2);
-      }
     }
     // A pnpm or vp command run inside t3code/ installs it as its own workspace and repoints t3's packages.
     if (fs.existsSync(path.join(repoRoot, "t3code/node_modules/.pnpm"))) {
