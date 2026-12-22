@@ -37,6 +37,7 @@ import {
   ownEntry,
   PAGE_TOKEN_HOURS,
   readStoredEnvironment,
+  readStoredHarness,
   resolveHarness,
   SETTINGS_SERVER,
 } from "@t3flare/harness-registry";
@@ -462,6 +463,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
               csrf,
               now: deps.now?.() ?? Date.now(),
               environment: deps.store.loadEnvironment(),
+              harness: deps.store.load(),
             });
       return new Response(html, {
         status: record === undefined ? 404 : 200,
@@ -499,7 +501,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
         registry: EXTENSIONS,
         tools: BUILTIN_TOOLS,
         t3Tools: deps.store.lastT3Tools() ?? null,
-        stored,
+        stored: readStoredHarness(stored),
       });
     }
     if (path === `${SETTINGS_PAGE_PATH}/api/environment`) {
@@ -694,7 +696,7 @@ export const handleHarness = async (request: Request, deps: HarnessDeps): Promis
     return refused(400, "the body is one change: { extension, enabled?, settings? }");
   const decoded = decodeHarnessChange(changeOf(body));
   if (!decoded.ok) return refused(400, `the body is one change: { extension, enabled?, settings? }: ${decoded.error}`);
-  return answer(changeExtension(ops, decoded.change, options));
+  return answer(await changeExtension(ops, decoded.change, options));
 };
 
 /**

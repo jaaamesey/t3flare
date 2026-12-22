@@ -30,9 +30,12 @@ import {
   type DisclosureCondition,
   type EnvironmentSettingEntry,
   fieldProblem,
+  isSecretField,
   type SettingEntry,
   type SettingValue,
+  type StoredSettingValue,
 } from "./fields.ts";
+import { isSealedValue } from "./variables.ts";
 import { FIND_DEFAULT_LIMIT, GREP_DEFAULT_LIMIT, LS_DEFAULT_LIMIT, TOOL_OUTPUT_LINES } from "./harnessConstants.ts";
 import { storedValueProblem } from "./storedValue.ts";
 import { EXPOSURES, legacyResolvedTools, type ResolvedTools, resolveTools, type ToolsLayer } from "./tools.ts";
@@ -665,7 +668,7 @@ export const resolvedToolsOf = (resolved: ResolvedHarness): ResolvedTools =>
  */
 export interface HarnessLayer extends ToolsLayer {
   readonly extensions?: Readonly<
-    Record<string, { readonly enabled?: boolean; readonly settings?: Readonly<Record<string, SettingValue>> }>
+    Record<string, { readonly enabled?: boolean; readonly settings?: Readonly<Record<string, StoredSettingValue>> }>
   >;
 }
 
@@ -889,15 +892,23 @@ const merge = (base: HarnessLayer, over: HarnessLayer | undefined): HarnessLayer
 export const resolveHarness = (
   stored: StoredHarness,
   scope: { readonly projectId?: string } = {},
+  extensionsList: ReadonlyArray<ExtensionEntry> = EXTENSIONS,
 ): ResolvedHarness & ResolvedTools => {
   const layer = merge(stored.global, scope.projectId === undefined ? undefined : stored.overrides[scope.projectId]);
   const tools = resolveTools(layer);
   const extensions: Record<string, { enabled: boolean; settings: Record<string, SettingValue> }> = {};
-  for (const entry of EXTENSIONS) {
+  for (const entry of extensionsList) {
     const choice = layer.extensions?.[entry.id];
     const settings: Record<string, SettingValue> = {};
-    for (const [key, setting] of Object.entries(entry.settings))
-      settings[key] = choice?.settings?.[key] ?? setting.schema.default;
+    for (const [key, setting] of Object.entries(entry.settings)) {
+      const raw = choice?.settings?.[key];
+      settings[key] =
+        raw === undefined
+          ? setting.schema.default
+          : isSecretField(setting.schema) && isSealedValue(raw)
+            ? ""
+            : (raw as SettingValue);
+    }
     const enabled =
       entry.tools !== undefined
         ? entry.tools.some((tool) => tools.tools[tool] !== "hidden")
@@ -907,15 +918,20 @@ export const resolveHarness = (
     extensions[entry.id] = { enabled, settings };
   }
   const settingsEntry = mcpServersOf(stored)[SETTINGS_SERVER];
+  const codemodeExt = extensions.codemode ?? {
+    enabled: false,
+    settings: { inlineBudget: 2_000, interruptBudget: DEFAULT_CODEMODE_INTERRUPT_BUDGET },
+  };
+  const toolSearchExt = extensions["tool-search"] ?? { enabled: false, settings: {} };
   return {
     revision: stored.revision,
     extensions,
     codemode: {
-      enabled: extensions.codemode!.enabled,
-      inlineBudget: extensions.codemode!.settings.inlineBudget as number,
-      interruptBudget: extensions.codemode!.settings.interruptBudget as number,
+      enabled: codemodeExt.enabled,
+      inlineBudget: codemodeExt.settings.inlineBudget as number,
+      interruptBudget: codemodeExt.settings.interruptBudget as number,
     },
-    toolSearch: { enabled: extensions["tool-search"]!.enabled },
+    toolSearch: { enabled: toolSearchExt.enabled },
     ...(settingsEntry === undefined
       ? {}
       : {
@@ -935,12 +951,46 @@ export interface HarnessChange {
   readonly settings?: Readonly<Record<string, unknown>>;
 }
 
+/**
+ * The stored Harness settings as a read shows them (ADR-0046): any secret extension setting's `SealedValue` blob
+ * (`iv`, `data`) is redacted to `{ secret: true, valueRedacted: true, fingerprint }` so raw ciphertext never leaves
+ * the Environment DO via `GET /api/settings`.
+ */
+export const readStoredHarness = (stored: StoredHarness): Readonly<Record<string, unknown>> => {
+  const redactLayer = (layer: HarnessLayer) => {
+    if (layer.extensions === undefined) return layer;
+    const extensions = Object.fromEntries(
+      Object.entries(layer.extensions).map(([id, choice]) => {
+        if (choice.settings === undefined) return [id, choice];
+        const settings = Object.fromEntries(
+          Object.entries(choice.settings).map(([key, value]) => [
+            key,
+            isSealedValue(value)
+              ? { secret: true as const, valueRedacted: true as const, fingerprint: value.fingerprint }
+              : value,
+          ]),
+        );
+        return [id, { ...choice, settings }];
+      }),
+    );
+    return { ...layer, extensions };
+  };
+  return {
+    ...stored,
+    global: redactLayer(stored.global),
+    overrides: Object.fromEntries(
+      Object.entries(stored.overrides).map(([projectId, layer]) => [projectId, redactLayer(layer)]),
+    ),
+  };
+};
+
 /** `stored` with `change` applied to Global and the revision bumped, or why it is refused. */
 export const applyChange = (
   stored: StoredHarness,
   change: HarnessChange,
+  extensionsList: ReadonlyArray<ExtensionEntry> = EXTENSIONS,
 ): { readonly ok: true; readonly harness: StoredHarness } | { readonly ok: false; readonly error: string } => {
-  const entry = entryOf(change.extension);
+  const entry = extensionsList.find((candidate) => candidate.id === change.extension);
   if (entry === undefined) return { ok: false, error: `${change.extension}: no such extension` };
   if (entry.locked !== undefined) return { ok: false, error: `${entry.id}: locked (${entry.locked})` };
   if (change.enabled !== undefined && entry.default === "always")
@@ -963,7 +1013,7 @@ export const applyChange = (
   const next = {
     ...before,
     ...(change.enabled === undefined ? {} : { enabled: change.enabled }),
-    settings: { ...before?.settings, ...(change.settings as Record<string, SettingValue> | undefined) },
+    settings: { ...before?.settings, ...(change.settings as Record<string, StoredSettingValue> | undefined) },
   };
   const harness: StoredHarness = {
     ...stored,
