@@ -120,3 +120,16 @@ as `token: 'meta-externalfetcher'` or example `/Users/...` paths) with no local 
 [ADR-0049](0049-settings-follow-local-parity-and-guardrails-are-opt-in.md)'s local parity and trusting the Owner with
 their own choices. The structural checks that keep t3flare working stay: UTF-8 text only, file size, file count, and set
 size bounds, Workspace path rules, and no links or submodules.
+
+## Refinement (#362, 2026-12-22): scoped per agent, mounted per agent
+
+An Environment skill carries an agent scope: `"all"` (a NULL column, kept distinct from listing all six IDs so an agent
+added later is in by itself) or a non-empty subset of the canonical IDs — `durable`, `codex`, `pi`, `claude`,
+`opencode`, `antigravity` — validated on write, stored sorted and deduplicated. §5's mount moves: every Workspace serves
+the set read-only at `/workspace/.t3flare/skills/<agent>`, one directory per agent holding only the skills scoped to
+it — no longer at `/workspace/.agents/skills`, which a CLI's directory up-walk could read as one of its own roots, so
+one agent's skills leaked to every CLI. The read-only lock binds the single parent, and each CLI profile links (or, for
+pi, flags) its own directory. The set's hash is made over the per-agent mounted view, so a scope change alone moves it
+and every Workspace remounts, cleaning stale entries; an Environment upgraded from the flat mount rewrites its stored
+hash over the projected view, and a Workspace ignores a listing or VFS entries the flat mount left. §1-§4 stand
+unchanged: pinned copies, the Owner's changes only, the same limits and audit.

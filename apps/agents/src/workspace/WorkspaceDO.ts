@@ -52,7 +52,13 @@ import type {
   TerminalAnswer,
   TerminalOpenInput,
 } from "@t3flare/workspace-client";
-import { type CliAgent, isCliAgent, type PromptTemplate, type SkillDiscovery, SKILLS_MOUNT } from "@t3flare/skills";
+import {
+  type CliAgent,
+  isCliAgent,
+  type PromptTemplate,
+  type SkillDiscovery,
+  SKILLS_MOUNT_ROOT,
+} from "@t3flare/skills";
 import { describeFailure, gitOutputCut, HARNESS_ROOT, REPO_ROOT, startRefusal } from "@t3flare/workspace-client";
 
 import * as git from "isomorphic-git";
@@ -209,7 +215,7 @@ import { scrollbackStore } from "./agentScrollback.ts";
 import { AgentTerminals, type ForgottenExit } from "./agentTerminals.ts";
 import { workspacePrompts, workspaceSkills } from "./skills.ts";
 import { mountWithFallback, skillSetMount, skillSetStore } from "./skillSet.ts";
-import { keepPriorSkills } from "./skillSetWait.ts";
+import { keepPriorSkills, type LegacySkillsSweepState, sweepLegacySkillsMount } from "./skillSetWait.ts";
 import { awaitContainerCopy, type TakeAnswer, takeSkillSet } from "./skillSetTake.ts";
 import { ContainerGate } from "./containerGate.ts";
 import { endTerminalsPastHolds, type AppliedHolds } from "./terminalHolds.ts";
@@ -402,6 +408,10 @@ const TERMINAL_EXPIRE_EVERY_MS = 15_000;
 const LAST_CAPTURE_KEY = "t3flare:last-capture";
 /** While a worktree is being made: its project's submodule paths (`#containerPatterns`). */
 const SUBMODULE_HINT_KEY = "t3flare:submodule-hint";
+/** Where Environment skills were mounted before #362 (SPI-1148's flat mount): a root no Workspace defines since. */
+const LEGACY_SKILLS_MOUNT = "/workspace/.agents/skills";
+/** Durable state of the legacy mount sweep (#362): `"pending"` while in flight, `"done"` (or legacy `true`) once swept. */
+const LEGACY_SKILLS_SWEPT_KEY = "t3flare:skills:legacy-mount-swept";
 /** Cached `repoFileSizes` for `REPO_ROOT`, keyed by the repo revision so cold wakes skip full VFS tree walks. */
 const REPO_SIZES_KEY = "t3flare:repo-sizes";
 
@@ -424,10 +434,12 @@ const ContainerHost = withWorkspaceContainer(class extends DurableObject<Workspa
 
 export class WorkspaceDO extends ContainerHost {
   readonly #workspace: ComputerWorkspace;
-  /** The Environment skill set the mount at `SKILLS_MOUNT` serves (SPI-1148): empty until one is handed over. */
+  /** The Environment skill set the mount at `SKILLS_MOUNT_ROOT` serves, one directory per agent (#362): empty until one is handed over. */
   readonly #skillSet: ReturnType<typeof skillSetStore>;
   /** What the Workspace had at the mount before it existed, moved aside once (`#ready`). */
   #priorChecked: Promise<void> | undefined;
+  /** The pre-#362 Environment skills mount's VFS entries, swept once ever (`#sweepLegacySkillsMount`). */
+  #legacySkillsSwept: Promise<void> | undefined;
   /** Patch 0011's secret files swept once this wake (`#ready`). */
   #secretsSwept: Promise<void> | undefined;
   /** The launch (its start time) whose lock failure was logged (SPI-1148, plan §4.3). */
@@ -748,9 +760,9 @@ export class WorkspaceDO extends ContainerHost {
           return run(NOOP_SPAN);
         },
       },
-      // The Environment skill set appears read-only: a write under the mount fails with EROFS, and a set of another
-      // hash replaces the copy (`takeEnvironmentSkills`).
-      mounts: { [SKILLS_MOUNT]: skillSetMount(skillSet) },
+      // The Environment skill set appears read-only, one directory per agent (#362): a write under the mount fails with
+      // EROFS, and a set of another hash replaces the copy (`takeEnvironmentSkills`).
+      mounts: { [SKILLS_MOUNT_ROOT]: skillSetMount(skillSet) },
       // The Variables under every command computer runs, on either backend (SPI-1152, `variables.ts`).
       backends: [
         this.#withVariables(new WorkerShellBackend({ loader: env.LOADER, workspace: ref, ctx })),
@@ -1165,7 +1177,7 @@ export class WorkspaceDO extends ContainerHost {
     return runtime;
   }
 
-  /** Ensures `/workspace/.agents/skills` is bind-mounted read-only and submodule dirs exist once per Container runtime. */
+  /** Ensures `/workspace/.t3flare/skills` is bind-mounted read-only and submodule dirs exist once per Container runtime. */
   async #ensureSkillsLocked(runtime?: string, patterns?: ReadonlyArray<string>): Promise<void> {
     const container = this.ctx.container;
     if (container === undefined || !container.running) return;
@@ -1330,13 +1342,15 @@ export class WorkspaceDO extends ContainerHost {
   }
 
   /**
-   * computer's `ready()`, after what the Workspace had at the Environment skills' mount before it existed is moved aside
-   * (computer clears a mount's root when it first indexes it; SPI-1148).
+   * computer's `ready()`, after the pre-#362 Environment skills mount's VFS entries are swept and what the Workspace
+   * had at the mount before it existed is moved aside (computer clears a mount's root when it first indexes it;
+   * SPI-1148).
    */
   async #ready(): Promise<void> {
+    await this.#sweepLegacySkillsMount();
     this.#priorChecked ??= keepPriorSkills({
       fs: this.#workspace.fs,
-      mount: SKILLS_MOUNT,
+      mount: SKILLS_MOUNT_ROOT,
       indexed: () => this.#mountIndexed(),
       warn: (message) => console.warn(JSON.stringify({ t3flare: "skills-prior-moved", message })),
     }).then(
@@ -1354,10 +1368,55 @@ export class WorkspaceDO extends ContainerHost {
     await this.#secretsSwept;
   }
 
+  /**
+   * Sweeps what the pre-#362 mount left (SPI-1148's `/workspace/.agents/skills`, a root no Workspace defines since
+   * #362): its `_vfs_mounts` row and the files under it, so the flat mount's skills stop being synced to Containers
+   * and read up-walk — the leak #362 closes. Nothing real sits there: a Workspace's repo is at `/workspace/repo`, and
+   * what the Workspace itself had there was moved aside long before (keepPriorSkills). Persists `"pending"` before
+   * deleting `_vfs_mounts` and only marks `"done"` after `fs.rm` succeeds, so a failed `fs.rm` (e.g. transient EROFS
+   * on a warm isolate) or an isolate crash still retries `fs.rm` on the next call.
+   */
+  async #sweepLegacySkillsMount(): Promise<void> {
+    this.#legacySkillsSwept ??= sweepLegacySkillsMount({
+      state: () => this.ctx.storage.kv.get<LegacySkillsSweepState>(LEGACY_SKILLS_SWEPT_KEY),
+      setState: (state) => this.ctx.storage.kv.put(LEGACY_SKILLS_SWEPT_KEY, state),
+      mounted: () => {
+        try {
+          return (
+            this.ctx.storage.sql.exec("SELECT 1 FROM _vfs_mounts WHERE root = ?", LEGACY_SKILLS_MOUNT).toArray()
+              .length > 0
+          );
+        } catch {
+          // A computer with no such table predates mounts entirely: nothing to sweep.
+          return false;
+        }
+      },
+      deleteMount: () => {
+        this.ctx.storage.sql.exec("DELETE FROM _vfs_mounts WHERE root = ?", LEGACY_SKILLS_MOUNT);
+      },
+      removeFiles: () =>
+        this.#compactor.trackFsWrite(() =>
+          this.#workspace.fs.rm(LEGACY_SKILLS_MOUNT, { recursive: true, force: true }),
+        ),
+      warn: () =>
+        console.warn(JSON.stringify({ t3flare: "skills-legacy-mount-swept", workspace: this.#workspaceId() ?? null })),
+    }).then(
+      () => undefined,
+      (cause: unknown) => {
+        // Swept again by the next call: a removal this isolate refused, not one never to retry.
+        this.#legacySkillsSwept = undefined;
+        throw cause;
+      },
+    );
+    await this.#legacySkillsSwept;
+  }
+
   /** Whether computer has indexed the skills' mount (its own table); a table it cannot read counts as indexed. */
   #mountIndexed(): boolean {
     try {
-      return this.ctx.storage.sql.exec("SELECT 1 FROM _vfs_mounts WHERE root = ?", SKILLS_MOUNT).toArray().length > 0;
+      return (
+        this.ctx.storage.sql.exec("SELECT 1 FROM _vfs_mounts WHERE root = ?", SKILLS_MOUNT_ROOT).toArray().length > 0
+      );
     } catch {
       return true;
     }
@@ -1381,11 +1440,11 @@ export class WorkspaceDO extends ContainerHost {
 
   /**
    * Takes the Environment skill set when `hash` (the Environment's, carried by a turn) differs from the one held, and
-   * serves it read-only at `SKILLS_MOUNT` (SPI-1148, ADR-0033, plan §4.1-§4.2). A set this Workspace refused is not read
-   * again until the hash moves. A set that is no set, or cannot be mounted, is refused, reported to the Environment, and
-   * the Workspace keeps the one it held (else the empty set). Then, outside `blockConcurrencyWhile` (inside it, the
-   * command's own calls to this object would wait for it), a running Container's copy is waited for; a stopped one is
-   * never started. Never throws for the set's sake.
+   * serves it read-only at `SKILLS_MOUNT_ROOT`, one directory per agent (#362; SPI-1148, ADR-0033, plan §4.1-§4.2). A
+   * set this Workspace refused is not read again until the hash moves. A set that is no set, or cannot be mounted, is
+   * refused, reported to the Environment, and the Workspace keeps the one it held (else the empty set). Then, outside
+   * `blockConcurrencyWhile` (inside it, the command's own calls to this object would wait for it), a running
+   * Container's copy is waited for; a stopped one is never started. Never throws for the set's sake.
    */
   async takeEnvironmentSkills(hash: string): Promise<TakeAnswer> {
     this.#alive();
