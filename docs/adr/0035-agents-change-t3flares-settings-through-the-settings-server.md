@@ -372,3 +372,33 @@ Supersedes §9's Change-page-only forcing (`needsPage`: `secret`, `skills`, `ove
    streams for 45 s. `resume` is listed whenever writes are listed, returns the settled outcome cleanly (`isError: false`)
    for already-closed changes, and both `resume` and `requestState`/form retries tolerate Elicitation mode switches
    without hard-refusing `other-mode` while preserving mode and caller boundaries.
+
+## Refinement (#364, 2026-12-22): narrowing writes are free in every non-plan mode, a decline follows the state it refused, and a body's null is its absence
+
+Owner-approved friction relaxations; every real safety boundary stands (the access switch, plan-mode refusal, the
+owner-only answer, single-answer atomicity, the revision CAS, secret sealing, the strict schemas).
+
+1. **§4's "outside full access every write asks" is narrowed to asked changes.** A `free` change now applies at once for
+   t3flare's own agents in every runtime mode outside plan (`auto`, `auto-accept-edits`, `approval-required`), as it
+   always has in `full-access` and for Owner clients. Plan mode still refuses every write, and the modes are still the
+   Environment's own record, never the caller's word.
+2. **§3's direction rule reaches the narrowing changes it missed.** Free, by direction:
+   - a shrunk Container size (every resource at most the before one's, one less) and shrunk custom size resources;
+   - Variables removed (only removals; adding or changing one still puts new text in front of commands);
+   - `containerSetup`, `imageSetup` and `globalMiseConfig` cleared to empty (any other change is new text or code);
+   - `builderInBudget` turned off (`true` to `false`), and `rebuildEveryDays` shortened or turned off (`0`);
+   - `change_skills` `remove` (disable already was); `install`, `update` and `enable` stay asked;
+   - the Settings server's own entry (superseding plan D5's "asked in either direction" for it, and the SPI-1322
+     refinement's for the limits): turning it or its writes off, hiding its tools, and tightening a limit (lowering
+     count limits, or lengthening `strikeWindowMinutes`, `strikeLockMinutes` or `declinedRepeatMinutes`) are free;
+     widening it (including shortening or disabling lockout/cooldown durations, narrowing `strikeWindowMinutes` from
+     off, or raising/disabling count limits) and changing its Elicitation mode stay asked. A preset rewriting the entry
+     stays asked.
+   - `previewPorts` stays asked in both directions, as ADR-0035 §3 always had it.
+3. **A body's explicit `null` is its absence.** Both the Settings panel APIs and the Settings server MCP write tools
+   strip explicit `null` on optional fields (including nested objects like `settings` and `t3.exposure`) via a shared
+   helper rather than refusing them; a non-null value that does not fit is refused as strictly as before. Per-tool
+   exposure entries (`toolExposure`, `tools`, `t3.tools`) keep `null` as their intentional reset-to-default meaning.
+4. **A decline refuses only the state it refused.** The Declined repeat ignores a decline once the entity's revision has
+   moved since the change was asked, so a legitimate retry against the new state is not stuck behind the old refusal.
+   The Workspaces' and the Base snapshot's revision never moves, so a declined Purge or Rebuild keeps its repeat.

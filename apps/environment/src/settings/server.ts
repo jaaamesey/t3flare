@@ -24,7 +24,6 @@ import {
   applyToolsChange,
   BUILTIN_TOOLS,
   OFFERED_PRESETS,
-  type ToolsChange,
   applyEnvironmentChange,
   CARD_TEXT_MAX,
   cardText,
@@ -60,6 +59,7 @@ import { planPurge, purgeNow, type WorkspaceActionsDeps } from "../agents/worksp
 import { workspacesView } from "../agents/workspaceView.ts";
 import type { ParkedChangeAnswer } from "../provider/cli/parked.ts";
 
+import { decodeToolsChange, withoutNulls } from "../harness/changeBodies.ts";
 import { containerCostTable } from "../harness/containerCost.ts";
 import { changePagePath, OPEN_CHANGES_PATH } from "../harness/paths.ts";
 import {
@@ -323,15 +323,15 @@ const getSettings = async (
         writes: settingsEntry?.writes ?? true,
         elicitationMode: settingsServerElicitationModeOf(stored),
       },
-      // The Settings server's own limits (SPI-1322): its entry's settings, every change to them asked, each with where the
-      // page shows it.
+      // The Settings server's own limits (SPI-1322): its entry's settings, judged by direction (#364: tightening one
+      // free, loosening one asked), each with where the page shows it.
       settingsServerLimits: SETTINGS_SERVER_LIMIT_KEYS.map((key) => ({
         key,
         title: SETTINGS_SERVER_LIMITS[key].title,
         description: SETTINGS_SERVER_LIMITS[key].description,
         value: settingsServerLimitsOf(stored)[key],
         schema: SETTINGS_SERVER_LIMITS[key].schema,
-        tier: "asked",
+        tier: SETTINGS_SERVER_LIMITS[key].tier ?? "asked",
         ...disclosureReport({ settingsServer: key }),
       })),
     });
@@ -446,13 +446,15 @@ const fromOutcome = (outcome: {
         ...(outcome.status === 409 && outcome.revision !== undefined ? { moved: outcome.revision } : {}),
       };
 
-const planExtension = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
+const planExtension = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, unknown>>): PlanOrRefusal => {
+  const args = withoutNulls(rawArgs);
   const extension = stringArg(args, "extension");
   if (extension === undefined) return { refused: "extension names one extension" };
   if (args.enabled !== undefined && typeof args.enabled !== "boolean") return { refused: "enabled is true or false" };
-  const settings = args.settings === undefined ? undefined : objectArg(args.settings);
-  if (args.settings !== undefined && settings === undefined)
+  const rawSettings = args.settings === undefined ? undefined : objectArg(args.settings);
+  if (args.settings !== undefined && rawSettings === undefined)
     return { refused: "settings is an object of setting names and values" };
+  const settings = rawSettings === undefined ? undefined : withoutNulls(rawSettings);
   const change: HarnessChange = {
     extension,
     ...(args.enabled === undefined ? {} : { enabled: args.enabled as boolean }),
@@ -471,28 +473,9 @@ const planExtension = (deps: SettingsServerDeps, args: Readonly<Record<string, u
 };
 
 const planTools = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
-  const tools = args.tools === undefined ? undefined : objectArg(args.tools);
-  const t3 = args.t3 === undefined ? undefined : objectArg(args.t3);
-  if (args.tools !== undefined && tools === undefined)
-    return { refused: "tools is an object of tool names and Exposures" };
-  if (args.t3 !== undefined && t3 === undefined)
-    return { refused: "t3 is an object: exposure, and tools by t3's names" };
-  const t3Tools = t3?.tools === undefined ? undefined : objectArg(t3.tools);
-  if (t3?.tools !== undefined && t3Tools === undefined)
-    return { refused: "t3.tools is an object of t3 tool names and Exposures" };
-  // Only the fields a tools change takes (SPI-1199 review): anything else the call carried is dropped.
-  const change = {
-    ...(args.preset === undefined ? {} : { preset: args.preset }),
-    ...(tools === undefined ? {} : { tools }),
-    ...(t3 === undefined
-      ? {}
-      : {
-          t3: {
-            ...(t3.exposure === undefined ? {} : { exposure: t3.exposure }),
-            ...(t3Tools === undefined ? {} : { tools: t3Tools }),
-          },
-        }),
-  } as ToolsChange;
+  const decoded = decodeToolsChange(args);
+  if (!decoded.ok) return { refused: decoded.error };
+  const { change } = decoded;
   const stored = deps.ops.store.load();
   const applied = applyToolsChange(stored, change);
   if (!applied.ok) return { refused: applied.error };
@@ -538,8 +521,9 @@ const withheldText = (variables: unknown): string => {
 };
 
 const planEnvironment = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
-  const settings = objectArg(args.settings);
-  if (settings === undefined) return { refused: "settings is an object of Environment settings" };
+  const rawSettings = objectArg(args.settings);
+  if (rawSettings === undefined) return { refused: "settings is an object of Environment settings" };
+  const settings = withoutNulls(rawSettings);
   const stored = deps.ops.store.loadEnvironment();
   const applied = applyEnvironmentChange(stored, { settings });
   if (!applied.ok) return { refused: applied.error };
@@ -581,9 +565,10 @@ const digestsOf = (shown: ChangeView | undefined): Readonly<Record<string, strin
     : undefined;
 };
 
-const planSkills = (deps: SettingsServerDeps, args: Readonly<Record<string, unknown>>): PlanOrRefusal => {
+const planSkills = (deps: SettingsServerDeps, rawArgs: Readonly<Record<string, unknown>>): PlanOrRefusal => {
   const skills = deps.ops.skills;
   if (skills === undefined) return { refused: "The Environment skills are not available here." };
+  const args = withoutNulls(rawArgs);
   const op = stringArg(args, "op");
   const name = stringArg(args, "name");
   const row = name === undefined ? undefined : skills.store.get(name);
@@ -720,8 +705,8 @@ const planSkills = (deps: SettingsServerDeps, args: Readonly<Record<string, unkn
 };
 
 /**
- * The Base snapshot's Rebuild (ADR-0047 §5, SPI-1332): free, in every mode's own way (a full-access thread runs it, any
- * other asks on the free card), with no revision: it builds the settings already saved.
+ * The Base snapshot's Rebuild (ADR-0047 §5, SPI-1332): free, applied at once in every mode outside plan (#364), with no
+ * revision: it builds the settings already saved.
  */
 const planRebuildBase = (deps: SettingsServerDeps): PlanOrRefusal => {
   const rebuild = deps.rebuildBase;
@@ -1258,7 +1243,9 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
   // The Settings server's limits as stored now (SPI-1322, the changes table's `limits`), read once for this call: both
   // checks below judge by the same.
   const limits = deps.changes.limits();
-  const capped = capRefusal(deps.changes, caller, hash, deps.ops.now(), openListOf(deps), limits);
+  const capped = capRefusal(deps.changes, caller, hash, deps.ops.now(), openListOf(deps), limits, (entity) =>
+    revisionOf(deps, entity),
+  );
   if (capped !== undefined) return capAnswer(capped);
   // Its record is one row (SPI-1365): a change too large to keep is refused before it opens.
   const tooLarge = changeArgsProblem(input.args);
@@ -1302,7 +1289,9 @@ const openAskedChange = async (deps: SettingsServerDeps, input: AskedInput): Pro
   };
   const again = reused();
   if (again !== undefined) return again;
-  const raced = capRefusal(deps.changes, caller, hash, now, openListOf(deps), limits);
+  const raced = capRefusal(deps.changes, caller, hash, now, openListOf(deps), limits, (entity) =>
+    revisionOf(deps, entity),
+  );
   if (raced !== undefined) return capAnswer(raced);
   deps.changes.insert(record);
   log("settings-change", { outcome: "open", change: id, tier: "asked", mode, needsPage: needsPage ?? null });
@@ -1452,8 +1441,9 @@ const sealedArgs = async (
   | { readonly ok: true; readonly args: Readonly<Record<string, unknown>>; readonly shownArgs?: unknown }
   | { readonly ok: false; readonly error: string }
 > => {
-  const settings = tool === "change_environment" ? objectArg(args.settings) : undefined;
-  if (settings === undefined) return { ok: true, args };
+  const rawSettings = tool === "change_environment" ? objectArg(args.settings) : undefined;
+  if (rawSettings === undefined) return { ok: true, args };
+  const settings = withoutNulls(rawSettings);
   const stored = deps.ops.store.loadEnvironment();
   const sealed = await sealVariablesIn(settings, stored, deps.ops.variableSealer);
   if (!sealed.ok) return sealed;
@@ -1765,11 +1755,10 @@ const ownerWrite = async (deps: SettingsServerDeps, input: OwnerCallInput): Prom
   const prepared = await prepareWrite(deps, tool, args, log);
   if (prepared.kind === "result") return result(prepared.answer);
   const { planned, expected } = prepared;
-  // Own agents outside `full-access` elicit even `free` writes via the configured elicitation mode (never a blocking card).
-  const ownModes =
-    caller.door === "own" ? deps.modes({ door: "own", thread: caller.thread, agent: caller.agent }) : undefined;
-  const mustAsk = planned.verdict.tier !== "free" || (caller.door === "own" && ownModes?.runtimeMode !== "full-access");
-  if (mustAsk) return ownerAsk(deps, input, planned, expected);
+  // Only an `asked` change waits for the owner (#364): a `free` narrowing change applies at once for t3flare's own
+  // agents in every runtime mode outside plan (which `callerWriteBar` above already refused, with the modes the
+  // Environment's own record tells), as it always has for an Owner client.
+  if (planned.verdict.tier !== "free") return ownerAsk(deps, input, planned, expected);
   // Off (0, the default, SPI-1386): never hit, and not counted.
   const applied = deps.changes.limits().appliedPerHour;
   const capKey = capKeyOf(caller.door, caller.key);

@@ -9,8 +9,9 @@ export type FieldSchema =
    * `maximum`: a named constraint or a sanity bound (ADR-0048 §1); absent only where no value breaks anything (the
    * SPI-1368 refinement), and then any safe integer from `minimum` is taken. `off`: a guardrail with no limit at 0
    * (SPI-1386), its `minimum` then 0: the Settings page shows 0 as an empty field, and a Change tier ranks it above every
-   * limit (`offRank`). `offLabel`: what the empty field says, where "off" would read wrong (a retention's "kept: off"
-   * reads as not kept); "off" without it.
+   * limit (`offRank`) unless `offRank: "low"` marks 0 as the loosest value (disabled lockout/cooldown, where 0 ranks at
+   * zero). `offLabel`: what the empty field says, where "off" would read wrong (a retention's "kept: off" reads as not
+   * kept); "off" without it.
    */
   | {
       readonly type: "integer";
@@ -19,6 +20,7 @@ export type FieldSchema =
       readonly default: number;
       readonly off?: true;
       readonly offLabel?: string;
+      readonly offRank?: "high" | "low";
     }
   /**
    * A number with no maximum of t3flare's (a custom Container size's resources, SPI-1365: Cloudflare's account limits
@@ -85,9 +87,12 @@ export type EnvironmentValue =
 /**
  * A setting's Change tier rule (ADR-0035 §3, plan D5): `free` in either direction; `down-free` free when a boolean is
  * set to false or an integer lowered, asked the other way; `up-free` free when an integer is raised, asked when it is
- * lowered (ADR-0043 §6: the Grace, which destroys sooner when shorter). Absent: every change to it is asked.
+ * lowered (ADR-0043 §6: the Grace, which destroys sooner when shorter). The #364 refinements: `size-free`, the
+ * Container size, free when it shrinks (every resource at most, one less; `tiers.ts` judges it against the resolved
+ * custom resources); `removal-free`, Variables, free when the change only removes; `clear-free`, a file setting, free
+ * when it is cleared to empty. Absent: every change to it is asked.
  */
-export type SettingTier = "free" | "down-free" | "up-free";
+export type SettingTier = "free" | "down-free" | "up-free" | "size-free" | "removal-free" | "clear-free";
 
 /**
  * What shows a contextual setting (ADR-0049 §6): `equals`, one of `settings` (its group's own) holding that value (a
