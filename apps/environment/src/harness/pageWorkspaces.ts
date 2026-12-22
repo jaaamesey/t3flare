@@ -11,6 +11,9 @@ import { icon } from "./pageIcons.ts";
 /** The section's input: the view, or why it could not be read (the section says so, and offers nothing to act on). */
 export type WorkspacesSectionInput = WorkspacesView | { readonly error: string };
 
+/** Bounded parallel disk-usage fetches in the Workspaces table: guards the browser connection pool and Worker DO fan-out. */
+export const WORKSPACE_USAGE_CONCURRENCY = 6;
+
 type Escape = (text: string) => string;
 type Time = (at: number) => string;
 
@@ -51,7 +54,7 @@ const graceForm = (escape: Escape, time: Time, view: WorkspacesView): string => 
 <div class="row-extra"><fieldset class="grace-choices"><legend class="sr">When the Sweep purges</legend>
 <div class="inline-field"><input type="radio" id="grace-days" name="grace" value="days"${view.purging ? " checked" : ""}><label for="grace-days">Purge after</label><input type="number" inputmode="numeric" id="grace-days-n" data-grace-days aria-label="Grace in days" required min="1" max="${MAX_GRACE_DAYS}" step="1" value="${escape(String(view.graceDays === 0 ? DEFAULT_GRACE_DAYS : view.graceDays))}"><span class="hint">days</span></div>
 <div class="inline-field"><input type="radio" id="grace-never" name="grace" value="never"${view.purging ? "" : " checked"}><label for="grace-never">Never purge</label></div>
-<p class="hint">${state}</p></fieldset>
+<p class="hint" data-grace-state>${state}</p></fieldset>
 <div class="save"><span class="save-note" data-save-note aria-live="polite"></span><button type="submit" class="btn btn-sm" data-save disabled>Save</button></div></div></div>
 ${overridden}</form>`;
 };
@@ -116,7 +119,7 @@ const workspaceRow = (escape: Escape, time: Time, view: WorkspacesView, row: Wor
   ].filter((action) => action !== "");
   return `<tr data-workspace="${escape(row.id)}"${nested ? ' class="wt"' : ""}><td data-label="Workspace"><div><strong>${pathHtml(escape, row.title)}</strong><span class="src"><code>${pathHtml(escape, row.id)}</code>${facts === "" ? "" : ` · ${facts}`}</span></div></td><td data-label="Status"><div><span class="pill${pill === "" ? "" : ` ${pill}`}">${escape(row.status)}</span>${
     row.lastError === null ? "" : `<span class="src">${escape(row.lastError)}</span>`
-  }</div></td><td data-label="Referenced by"><div>${references}</div></td><td data-label="Purged"><div>${purgeCell(escape, time, view, row)}</div></td><td class="files" data-label="Files"><div data-workspace-usage="${escape(row.id)}">—</div></td><td class="actions" data-label="Act"><div class="workspace-actions">${actions.join("")}</div></td></tr>`;
+  }</div></td><td data-label="Referenced by"><div>${references}</div></td><td data-label="Purged"><div data-workspace-purged="${escape(row.id)}">${purgeCell(escape, time, view, row)}</div></td><td class="files" data-label="Files"><div data-workspace-usage="${escape(row.id)}">—</div></td><td class="actions" data-label="Act"><div class="workspace-actions">${actions.join("")}</div></td></tr>`;
 };
 
 /** The typed-name dialog (ADR-0044 §4): the script fills it from the Purge button's data, and posts the typed name. */
@@ -133,7 +136,7 @@ const PURGE_DIALOG = `<dialog class="dialog" data-purge-dialog aria-labelledby="
 /** Every Workspace (ADR-0044 §1), or the empty state; a failed read says so. */
 export const workspacesSection = (escape: Escape, time: Time, input: WorkspacesSectionInput | undefined): string => {
   if (input === undefined) return "";
-  const head = `<div class="section-head"><h2 id="workspaces-title">${icon("folder")}Workspaces</h2>${
+  const head = `<div class="section-head"><h1 id="workspaces-title">${icon("folder")}Workspaces</h1>${
     "error" in input
       ? ""
       : `<div class="section-actions"><button type="button" class="btn btn-sm" data-sweep-preview>Preview the Sweep</button><button type="button" class="btn btn-sm" data-sweep-run>${icon("play")}Run the Sweep</button></div>`
@@ -166,44 +169,104 @@ ${PURGE_DIALOG}
 /** The section's behaviour, appended to the page's one script: answers go in with textContent, never as HTML. */
 export const WORKSPACES_SCRIPT = `
 // The Workspaces section (ADR-0044): the Grace's control, the Files column, the typed-name Purge, Restore, Stop, the Sweep.
+const localTimeNode = (ms) => {
+  const at = new Date(ms);
+  const node = el("time", format.format(at));
+  node.dateTime = at.toISOString();
+  node.title = at.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  return node;
+};
+const refreshWorkspaceDeadlines = async () => {
+  const view = await getJson("/_t3flare/settings/api/workspaces");
+  const stateEl = graceForm?.querySelector("[data-grace-state]");
+  if (stateEl !== null && stateEl !== undefined) {
+    if (!view.purging) {
+      stateEl.textContent = "Never purge: the Sweep marks what nothing references and purges nothing. Purge after offers ${DEFAULT_GRACE_DAYS} days, the default.";
+    } else if (view.purgingSince === null) {
+      stateEl.textContent = "Purging starts its Grace at the next Sweep: nothing is purged before one Grace after it.";
+    } else {
+      stateEl.replaceChildren(
+        document.createTextNode("Purging since "),
+        localTimeNode(view.purgingSince),
+        document.createTextNode(": nothing is purged before "),
+        localTimeNode(view.purgingSince + view.graceMs),
+        document.createTextNode("."),
+      );
+    }
+  }
+  const allRows = view.rows.flatMap((row) => [row, ...row.worktrees]);
+  for (const row of allRows) {
+    const cell = document.querySelector('[data-workspace-purged="' + CSS.escape(row.id) + '"]');
+    if (cell === null) continue;
+    const nodes = [];
+    if (row.purgeDue !== null) {
+      nodes.push(localTimeNode(row.purgeDue));
+    } else {
+      const label = row.status === "in use"
+        ? "never while referenced"
+        : row.status === "tombstone (kept)"
+          ? "never: kept"
+          : !view.purging
+            ? "never: purging is off"
+            : row.status === "unreferenced"
+              ? "dated at the next Sweep"
+              : "—";
+      nodes.push(document.createTextNode(label));
+      if (row.status !== "in use" && row.planned && row.planned.why) nodes.push(el("span", row.planned.why, "src"));
+    }
+    cell.replaceChildren(...nodes);
+  }
+};
 const graceForm = document.querySelector("form[data-grace]");
 if (graceForm !== null) {
   const save = graceForm.querySelector("[data-save]");
-  const note = graceForm.querySelector("[data-save-note]");
   const days = graceForm.querySelector("[data-grace-days]");
   const never = () => graceForm.querySelector("[name=grace]:checked").value === "never";
   const sync = () => { days.disabled = never(); };
+  const syncDirty = trackFormDirty(graceForm);
   for (const input of graceForm.querySelectorAll("input")) {
-    input.addEventListener("input", () => { save.disabled = false; note.textContent = "Unsaved changes"; sync(); });
-    input.addEventListener("change", sync);
+    input.addEventListener("input", () => { sync(); syncDirty(); });
+    input.addEventListener("change", () => { sync(); syncDirty(); });
   }
   sync();
   graceForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!never() && !days.reportValidity()) return;
     const settings = { graceDays: never() ? 0 : Number(days.value) };
-    if (await post("/_t3flare/settings/api/environment", { settings }, save)) done();
+    const response = await post("/_t3flare/settings/api/environment", { settings }, save);
+    if (response === undefined) return;
+    busy(save, false);
+    const answer = await response.json().catch(() => undefined);
+    if (answer && typeof answer.revision === "number") setRevision("environment", answer.revision);
+    markFormClean(graceForm, "Saved");
+    try { await refreshWorkspaceDeadlines(); } catch {}
   });
 }
-// A size never breaks across lines (a no-break space before its unit); what follows it wraps in a narrow cell.
-const sizeOf = (bytes) => (bytes < 1048576 ? (bytes / 1024).toFixed(1) + "\u00a0KiB" : (bytes / 1048576).toFixed(1) + "\u00a0MiB");
 // A running Container, and what it started from (SPI-1333); an older agents Worker does not say.
 const runningText = (usage) => (!usage.containerRunning ? "" : usage.startedFrom === "base" ? ", Container running from the Base snapshot" : usage.startedFrom === "image" ? ", Container running from the Workspace image" : ", Container running");
-// One request per row, one at a time, after the table renders (ADR-0044 §1): none starts a Container. A row's Stop
+// Bounded parallel disk-usage fetches after the table renders (ADR-0044 §1): none starts a Container. A row's Stop
 // Container shows once its read says the Container runs, or could not say (Stop is harmless on a stopped one).
-(async () => {
-  for (const cell of document.querySelectorAll("[data-workspace-usage]")) {
-    const stop = cell.closest("tr")?.querySelector("button[data-workspace-stop]");
-    try {
-      const usage = await getJson("/_t3flare/settings/api/workspaces/usage?id=" + encodeURIComponent(cell.dataset.workspaceUsage));
-      cell.textContent = sizeOf(usage.bytes) + runningText(usage);
-      if (stop) stop.hidden = !usage.containerRunning;
-    } catch (error) {
-      cell.textContent = "unknown";
-      if (stop) stop.hidden = false;
-    }
+{
+  const usageCells = [...document.querySelectorAll("[data-workspace-usage]")];
+  if (usageCells.length > 0) {
+    let nextUsage = 0;
+    const fetchUsage = async () => {
+      while (nextUsage < usageCells.length) {
+        const cell = usageCells[nextUsage++];
+        const stop = cell.closest("tr")?.querySelector("button[data-workspace-stop]");
+        try {
+          const usage = await getJson("/_t3flare/settings/api/workspaces/usage?id=" + encodeURIComponent(cell.dataset.workspaceUsage));
+          cell.textContent = formatBytes(usage.bytes, "\u00a0") + runningText(usage);
+          if (stop) stop.hidden = !usage.containerRunning;
+        } catch (error) {
+          cell.textContent = "unknown";
+          if (stop) stop.hidden = false;
+        }
+      }
+    };
+    void Promise.all(Array.from({ length: Math.min(${WORKSPACE_USAGE_CONCURRENCY}, usageCells.length) }, fetchUsage));
   }
-})();
+}
 const purgeDialog = document.querySelector("dialog[data-purge-dialog]");
 if (purgeDialog !== null) {
   const typed = purgeDialog.querySelector("[data-purge-confirm]");
@@ -236,13 +299,18 @@ if (purgeDialog !== null) {
 for (const button of document.querySelectorAll("button[data-workspace-restore]")) {
   button.addEventListener("click", async () => {
     const id = button.dataset.workspaceRestore;
-    if (!confirm("Restore " + id + "? The Tombstone is back at its path, and t3 lists the worktree again. Nothing references it yet, so its Grace starts over now, unless a thread in t3 takes the worktree again.")) return;
     if (await post("/_t3flare/settings/api/workspaces/restore", { id }, button)) done();
   });
 }
 for (const button of document.querySelectorAll("button[data-workspace-stop]")) {
   button.addEventListener("click", async () => {
-    if (await post("/_t3flare/settings/api/workspaces/stop", { id: button.dataset.workspaceStop }, button)) done();
+    const response = await post("/_t3flare/settings/api/workspaces/stop", { id: button.dataset.workspaceStop }, button);
+    if (response === undefined) return;
+    busy(button, false);
+    button.hidden = true;
+    const cell = button.closest("tr")?.querySelector("[data-workspace-usage]");
+    if (cell !== null && cell !== undefined) cell.textContent = cell.textContent.replace(/, Container running.*$/, "");
+    notify("ok", "Container stopped.");
   });
 }
 const sweepOut = document.querySelector("[data-sweep-out]");
@@ -272,6 +340,6 @@ if (sweeping !== null && sweepOut !== null) {
     busy(sweeping, false);
     if (response === undefined) return;
     showSweep(await response.json());
-    setTimeout(() => location.reload(), 2500);
+    setTimeout(done, 2500);
   });
 }`;
