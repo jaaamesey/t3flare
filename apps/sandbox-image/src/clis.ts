@@ -25,11 +25,11 @@ export const CLIS = {
   },
   /** Step 4b: OpenCode over ACP. */
   opencode: {
-    version: "2.6.6",
+    version: "2.6.7",
     /** The release tarball `opencode-linux-x64.tar.gz` of `v<version>` (anomalyco/opencode). */
-    sha256: "66c939505a2f03124afbe472501be419ab12c41458563ae09932c8bc6aa5072e",
+    sha256: "528ca8f31e1260ac12e3a1898227637fec5254fd0286f0b56dbe740b8ba87217",
     /** `opencode-linux-arm64.tar.gz`: only test:docker's image on an arm64 host (SPI-1151's skills probe). */
-    sha256Arm64: "503b9673ef2d38ff0ac9253388b9eb51a239d7d11af2fc8388d9872e0a67bba2",
+    sha256Arm64: "0dfa90d9c80b232d017b6d14432306e47ed491eb9e99efdf2a8c2b4e261ee184",
   },
   /** SPI-1460 (ADR-0051): Google Antigravity CLI (`agy`) over ACP. */
   antigravity: {
