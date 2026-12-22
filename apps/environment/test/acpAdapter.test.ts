@@ -6,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ProviderDriverKind, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import { makeAcpAdapter, type AcpAdapterRuntimeInput } from "@t3tools/provider-acp/server/adapter";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -23,8 +24,9 @@ import { describe, expect, it } from "vitest";
 
 import * as TestProviderHost from "../../../t3code/packages/provider-testing/src/TestProviderHost.ts";
 import { makeTurnInput } from "t3/src/orchestration-v2/Adapters/AcpAdapter.testkit.ts";
-import { acpFlavor } from "../src/provider/cli/acpDriver.ts";
+import { acpFlavor, type AcpFlavorOptions } from "../src/provider/cli/acpDriver.ts";
 import type { AcpCli } from "../src/provider/cli/acpFlavor.ts";
+import { CliSpawn, sessionFor } from "../src/provider/cli/wrapper.ts";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const AGENT = path.join(import.meta.dirname, "fixtures/fake-acp-agent.mjs");
@@ -115,6 +117,7 @@ const layerTest = Layer.mergeAll(IdAllocator.layer, McpProviderSessions.layer, T
 interface Script {
   readonly initialize: unknown;
   readonly sessionNew: unknown;
+  readonly rejectedModel?: string;
   readonly prompts: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>;
 }
 
@@ -139,10 +142,12 @@ const permission = (
   },
 });
 
-const session = Effect.fn("session")(function* (
+const makeHarness = Effect.fn("makeHarness")(function* (
   cli: AcpCli,
   build: (cwd: string) => Script,
-  policy: { readonly runtimeMode: string; readonly interactionMode?: "default" | "plan" },
+  options: {
+    readonly flavor?: Pick<AcpFlavorOptions, "directSignedIn" | "version">;
+  } = {},
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
   const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3flare-acp-" });
@@ -181,9 +186,32 @@ const session = Effect.fn("session")(function* (
   const instanceId = ProviderInstanceId.make(cli === "claude" ? "claudeAgent" : "opencode");
   const adapter = yield* makeAcpAdapter({
     instanceId,
-    flavor: acpFlavor(cli, driver, { spawn }),
+    flavor: acpFlavor(cli, driver, { ...options.flavor, spawn }),
     selfInvocation: { command: "none", entrypoint: undefined },
   });
+  const agentLog = () =>
+    fs
+      .readFileSync(logPath, "utf8")
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            received?: string;
+            answered?: string;
+            params?: Record<string, unknown>;
+            result?: { outcome?: { outcome: string; optionId?: string } };
+          },
+      );
+  return { adapter, instanceId, cwd, agentLog };
+});
+
+const session = Effect.fn("session")(function* (
+  cli: AcpCli,
+  build: (cwd: string) => Script,
+  policy: { readonly runtimeMode: string; readonly interactionMode?: "default" | "plan" },
+) {
+  const { adapter, instanceId, cwd, agentLog } = yield* makeHarness(cli, build);
   const threadId = ThreadId.make(`thread-${cli}`);
   const modelSelection = { instanceId, model: "comm/claude-sonnet-5-5" } as const;
   const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
@@ -213,20 +241,6 @@ const session = Effect.fn("session")(function* (
       if (predicate(event)) return event;
     }
   }, Effect.timeout("20 seconds"));
-  const agentLog = () =>
-    fs
-      .readFileSync(logPath, "utf8")
-      .split("\n")
-      .filter((line) => line.length > 0)
-      .map(
-        (line) =>
-          JSON.parse(line) as {
-            received?: string;
-            answered?: string;
-            params?: Record<string, unknown>;
-            result?: { outcome?: { outcome: string; optionId?: string } };
-          },
-      );
   return { runtime, until, seen, agentLog, terminal: until((event) => event.type === "turn.terminal") };
 });
 
@@ -238,6 +252,121 @@ const answers = (log: ReturnType<Effect.Success<ReturnType<typeof session>>["age
     .map((entry) => entry.result?.outcome?.optionId ?? entry.result?.outcome?.outcome);
 const test = <A, E>(body: Effect.Effect<A, E, Layer.Success<typeof layerTest> | import("effect/Scope").Scope>) =>
   Effect.runPromise(body.pipe(Effect.scoped, Effect.provide(layerTest)));
+
+describe("Claude Code's direct ACP model IDs", () => {
+  const SONNET = "claude-sonnet-5-5";
+  const OPUS = "claude-opus-5-5";
+  const HAIKU = "claude-haiku-5-5";
+
+  const script = (): Script => {
+    const sessionNew = CLAUDE.sessionNew();
+    return {
+      initialize: CLAUDE.initialize,
+      sessionNew: {
+        ...sessionNew,
+        configOptions: sessionNew.configOptions.map((option) =>
+          option.id === "model"
+            ? {
+                ...option,
+                currentValue: "sonnet",
+                options: ["sonnet", "opus", "haiku"].map((value) => ({ value, name: value })),
+              }
+            : option,
+        ),
+      },
+      rejectedModel: HAIKU,
+      prompts: [],
+    };
+  };
+
+  const setup = Effect.fn("setupDirectClaude")(function* (model: string, directCliSignIn: boolean, version?: string) {
+    const { adapter, instanceId, cwd, agentLog } = yield* makeHarness("claude", script, {
+      flavor: { directSignedIn: () => true, ...(version === undefined ? {} : { version }) },
+    });
+    const threadId = ThreadId.make("claude-model");
+    const providerSessionId = ProviderSessionId.make("claude-model-session");
+    const modelSelection = { instanceId, model };
+    const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      cwd,
+    });
+    const session = sessionFor(new Map(), providerSessionId, cwd, threadId);
+    session.directCliSignIn = directCliSignIn;
+    const open = adapter
+      .openSession({ threadId, providerSessionId, modelSelection, runtimePolicy })
+      .pipe(Effect.provideService(CliSpawn, session));
+    return { open, threadId, instanceId, modelSelection, runtimePolicy, agentLog, session };
+  });
+
+  it("writes exact IDs on open and model change, and surfaces refusals without retrying an alias", () =>
+    test(
+      Effect.gen(function* () {
+        const { open, threadId, instanceId, modelSelection, runtimePolicy, agentLog, session } = yield* setup(
+          SONNET,
+          true,
+        );
+        const runtime = yield* open;
+        const providerThread = yield* runtime
+          .ensureThread({ threadId, modelSelection, runtimePolicy })
+          .pipe(Effect.provideService(CliSpawn, session));
+        const terminals = yield* Queue.unbounded<void>();
+        yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runForEach(() => Queue.offer(terminals, undefined)),
+          Effect.forkScoped,
+        );
+        const turn = Effect.fn("turn")(function* (model: string, ordinal: number) {
+          return yield* runtime
+            .startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now: yield* DateTime.now,
+                ordinal,
+                modelSelection: { instanceId, model },
+              }),
+            )
+            .pipe(Effect.provideService(CliSpawn, session));
+        });
+        const refused = yield* turn(HAIKU, 1).pipe(Effect.flip);
+        expect(knownProviderFailureMessage(refused)).toContain(`did not accept the model "${HAIKU}"`);
+        yield* turn(OPUS, 2);
+        yield* Queue.take(terminals).pipe(Effect.timeout("20 seconds"));
+        expect(
+          agentLog().flatMap(({ received, params }) =>
+            received === "session/set_config_option" && params?.configId === "model"
+              ? [params.value]
+              : received === "session/prompt"
+                ? ["prompt"]
+                : [],
+          ),
+        ).toEqual([SONNET, HAIKU, OPUS, "prompt"]);
+      }),
+    ));
+
+  it.each([
+    { model: SONNET, direct: false, outcome: "Failure" },
+    { model: SONNET, direct: true, version: "2.1.0", outcome: "Failure" },
+    { model: "claude-unknown-model", direct: true, outcome: "Failure" },
+    { model: "deleted/claude-sonnet-5-5", direct: true, outcome: "Failure" },
+    { model: "default", direct: true, outcome: "Success" },
+  ])("keeps normal validation for $model (direct=$direct, version=$version)", ({ model, direct, version, outcome }) =>
+    test(
+      Effect.gen(function* () {
+        const { open, agentLog } = yield* setup(model, direct, version);
+        expect((yield* open.pipe(Effect.result))._tag).toBe(outcome);
+        expect(
+          agentLog().some(
+            ({ received, params }) => received === "session/set_config_option" && params?.configId === "model",
+          ),
+        ).toBe(false);
+      }),
+    ),
+  );
+});
 
 describe("ACP adapter flavors (Claude Code & OpenCode)", () => {
   it("asks the owner at approval-required and pins the endpoint model slug on Claude Code", () =>

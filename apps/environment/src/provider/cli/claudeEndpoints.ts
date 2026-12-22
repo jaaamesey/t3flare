@@ -132,6 +132,10 @@ export const claudeDirectModels = (
   }));
 };
 
+export const isClaudeVersionedModel = (slug: string, version: string = CLIS.claude.version): boolean =>
+  slug.startsWith("claude-") &&
+  resolveClaudeModelsForVersion(BUNDLED_CLAUDE_MODEL_CATALOG, version).some((model) => model.slug === slug);
+
 /**
  * Claude Code's model list:
  * - with a direct CLI sign-in: native Claude models first (defaulting to stock Claude's default), followed by any

@@ -2,7 +2,7 @@
 // 2.2.7 did in M0's probes (their recorded initialize, session/new and request shapes), runs one scripted list of
 // steps per prompt, and writes every message it receives to $FAKE_ACP_LOG, one JSON line each.
 //   FAKE_ACP_SCRIPT=<json file> FAKE_ACP_LOG=<file> node fake-acp-agent.mjs
-// Script: { initialize, sessionNew, sessionNewError?, prompts: [[step…]…] } (`sessionNewError`: session/new's error
+// Script: { initialize, sessionNew, sessionNewError?, rejectedModel?, prompts: [[step…]…] } (`sessionNewError`: session/new's error
 // answer, e.g. ACP's -32000 auth_required); a step is { update } (a session/update), { request:
 // { method, params } } (waits for the answer), { result } (the prompt's own answer, default end_turn), or { respond }
 // (answers the prompt now and goes on: ACP v2, whose prompt is answered before the turn's work).
@@ -64,6 +64,13 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       send({ method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: message.params.modeId } } });
       return send({ id: message.id, result: {} });
     case "session/set_config_option": {
+      if (
+        script.rejectedModel !== undefined &&
+        message.params.configId === "model" &&
+        message.params.value === script.rejectedModel
+      ) {
+        return send({ id: message.id, error: { code: -32602, message: "Model unavailable for this account" } });
+      }
       const option = script.sessionNew.configOptions?.find((entry) => entry.id === message.params.configId);
       if (option !== undefined) option.currentValue = message.params.value;
       return send({ id: message.id, result: { configOptions: script.sessionNew.configOptions ?? [] } });
