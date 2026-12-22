@@ -58,6 +58,10 @@ on:
       checked_sha:
         description: "The commit to deploy (land.yml: the proven pin it landed); it must be main's tip"
         required: false
+      pair:
+        description: "Open a 15-minute window for pairing the first device with the bootstrap token"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -157,5 +161,18 @@ jobs:
           T3FLARE_GITHUB_APP_ID: ${{ secrets.T3FLARE_GITHUB_APP_ID }}
           T3FLARE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.T3FLARE_GITHUB_APP_PRIVATE_KEY }}
           # Unset on `bump`, whose tokens the job makes fresh.
+          T3_BOOTSTRAP_TOKEN: ${{ secrets.T3_BOOTSTRAP_TOKEN }}
+          T3FLARE_ADMIN_TOKEN: ${{ secrets.T3FLARE_ADMIN_TOKEN }}
+
+      # For an Owner with no checkout: arms the bootstrap token (docs/deploy.md, step 7). Prints only when the window closes.
+      - name: Open the pairing window
+        if: inputs.pair
+        working-directory: apps/environment
+        run: node scripts/stage.ts run "$STAGE" admin POST "/_t3flare/arm-bootstrap?minutes=15"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          T3FLARE_OWNER_EMAIL: ${{ secrets.T3FLARE_OWNER_EMAIL }}
+          T3FLARE_GITHUB_APP_ID: ${{ secrets.T3FLARE_GITHUB_APP_ID }}
+          T3FLARE_GITHUB_APP_PRIVATE_KEY: ${{ secrets.T3FLARE_GITHUB_APP_PRIVATE_KEY }}
           T3_BOOTSTRAP_TOKEN: ${{ secrets.T3_BOOTSTRAP_TOKEN }}
           T3FLARE_ADMIN_TOKEN: ${{ secrets.T3FLARE_ADMIN_TOKEN }}

@@ -4,15 +4,10 @@ name: Land
 # that push starts (deploy-prod.yml's push run): its conclusion is the Update's outcome. Then delete the landed `bump/*`
 # branches at or below the landed version.
 #
-# The push uses the deploy key T3FLARE_LAND_DEPLOY_KEY, the one secret of the `land` environment (deployable from `main`
-# only; it holds none of prod's), because ruleset `main` requires pull requests: deploy keys and admins skip it always,
-# and the two Apps only when merging a pull request. This was designed when the repo was a personal account's, where
-# GitHub Actions can't be a bypass actor; the repo is now an organisation's, and the design stays (ADR-0037's ADR-0038/0039
-# refinement). The t3flare App also mints agents' Container tokens, so it gets no direct-push skip. A deploy-key push,
-# unlike a GITHUB_TOKEN one, starts deploy-prod.yml. Two jobs: `check` (no environment, so no key on its runner) binds
-# to the proof and runs the land check on the candidate; `land` (environment `land`, its deploy key only) runs only
-# main's code and pushes the checked commit as a plain fast-forward (no force; the ruleset skip would allow one, so
-# git's own refusal is the guard). ADR-0037 §7.
+# This Deployment pushes with the job's own GITHUB_TOKEN, not upstream's deploy key: its `main` has no ruleset to skip.
+# Such a push starts no workflow, so the Deploy step dispatches deploy-prod.yml itself. Two jobs: `check` binds to the
+# proof and runs the land check on the candidate; `land` runs only main's code and pushes the checked commit as a plain
+# fast-forward (no force: git's own refusal is the guard). ADR-0037 §7.
 #
 # Bound to the proof (review B1): it lands `sha` only while the pin's branch still points at it, and only when `sha`
 # carries a `t3flare/proven` status set by GitHub Actions that names a run of bump.yml or cli-bump.yml on main
@@ -20,10 +15,6 @@ name: Land
 # no token in that step).
 # Idempotent (review F2): when main already holds the pin (or a newer one), there is nothing to push, and the run only
 # deploys main's tip. A press after a land whose deploy failed recovers that way, with or without its branch.
-#
-# The callers pass T3FLARE_LAND_DEPLOY_KEY by name (`secrets:` on their `land` job): a reusable workflow's environment
-# secret resolves to an empty string unless its caller passes it, and the passed name still resolves to the `land`
-# environment's value only in the job that enters that environment.
 #
 # Called by bump.yml and cli-bump.yml on a fresh runner that ran no upstream code and holds no stage secrets, with the
 # pin as one validated string (`t3:<tag>`, `cli:<cli>:<version>`). They never call it on a dry run. By hand, `dry_run`
@@ -37,8 +28,6 @@ on:
       pin: { type: string, required: true }
       sha: { type: string, required: false, default: "" }
       dry_run: { type: boolean, required: false, default: false }
-    secrets:
-      T3FLARE_LAND_DEPLOY_KEY: { required: true }
   workflow_dispatch:
     inputs:
       pin:
@@ -114,8 +103,7 @@ jobs:
     # Long enough to wait out deploy-prod's own 45 minutes and a queue in its group; with the bump job's 20, publish's
     # 15, plan's 5 and check's 5 this stays within an Update's 110 minutes from its start (ADR-0037, U92).
     timeout-minutes: 60
-    # For T3FLARE_LAND_DEPLOY_KEY, its only secret; its branch policy admits `main` alone, so a by-hand run from another
-    # ref stops here. Nothing from the candidate runs in this job.
+    # Nothing from the candidate runs in this job.
     environment: land
     permissions:
       contents: write
@@ -132,40 +120,18 @@ jobs:
         with:
           node-version-file: package.json
 
-      # A fast-forward only: a push that is not one is refused, and nothing is forced. The deploy key (see the header)
-      # lives in a 0600 file under the runner's temp directory for this step alone; GitHub's host keys come from its API.
+      # A fast-forward only: a push that is not one is refused, and nothing is forced.
       - name: Fast-forward main
         if: needs.check.outputs.mode == 'land'
-        run: |
-          # The key is set by hand, not by ci:setup (ADR-0037 §7); rotate by replacing the deploy key and this secret.
-          if [ -z "$LAND_DEPLOY_KEY" ]; then echo "T3FLARE_LAND_DEPLOY_KEY is not readable (the land environment's secret)."; exit 1; fi
-          dir=$(mktemp -d "$RUNNER_TEMP/land-key.XXXXXX")
-          trap 'rm -rf "$dir"' EXIT
-          (umask 077 && printf '%s\n' "$LAND_DEPLOY_KEY" > "$dir/key")
-          gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$dir/known_hosts"
-          GIT_SSH_COMMAND="ssh -F /dev/null -i '$dir/key' -o IdentitiesOnly=yes -o IdentityAgent=none -o UserKnownHostsFile='$dir/known_hosts' -o StrictHostKeyChecking=yes" \
-            git push "git@github.com:${GITHUB_REPOSITORY}.git" "$SHA:refs/heads/main"
+        run: git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$SHA:refs/heads/main"
         env:
           GH_TOKEN: ${{ github.token }}
-          LAND_DEPLOY_KEY: ${{ secrets.T3FLARE_LAND_DEPLOY_KEY }}
           SHA: ${{ needs.check.outputs.sha }}
 
-      # A landed commit: follow the push run the deploy key's push started. Deploy-only (main already held the pin), or
-      # no push run listed in time: dispatch one for main's tip and follow that.
+      # The push above starts no run: dispatch one for main's tip and follow it.
       - name: Deploy
         run: |
           run=""
-          if [ "$MODE" = land ]; then
-            for _ in $(seq 1 36); do
-              run=$(gh run list --workflow deploy-prod.yml --event push --branch main --commit "$SHA" --json databaseId --jq '.[0].databaseId // empty' || true)
-              if [ -n "$run" ]; then break; fi
-              sleep 5
-            done
-          fi
-          # A push run listed late would deploy alongside a dispatch: look once more first.
-          if [ -z "$run" ] && [ "$MODE" = land ]; then
-            run=$(gh run list --workflow deploy-prod.yml --event push --branch main --commit "$SHA" --json databaseId --jq '.[0].databaseId // empty' || true)
-          fi
           if [ -z "$run" ]; then
             stage=prod
             since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -183,7 +149,6 @@ jobs:
           gh run watch "$run" --interval 15 --exit-status
         env:
           GH_TOKEN: ${{ github.token }}
-          MODE: ${{ needs.check.outputs.mode }}
           SHA: ${{ needs.check.outputs.sha }}
 
       # Names from `pins.ts`'s parser only: this kind (and CLI), at or below the landed version.
