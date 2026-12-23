@@ -2075,7 +2075,8 @@ Moved from U58 when its Commissary readers went (SPI-1176).
 - **Where**:
   - `apps/environment/src/provider/cli/claudeEndpoints.ts` imports `BUNDLED_CLAUDE_MODEL_CATALOG` and
     `resolveClaudeModelsForVersion` directly from `t3code/apps/server/src/provider/ClaudeModelCatalog.ts` to populate
-    Claude Code's native model picker when a CLI sign-in is stored.
+    Claude Code's native model picker when a CLI sign-in is stored; `acpDriver.ts` reads t3's live `ModelCatalog` through
+    `resolveClaudeModelCatalog` (the bundled one until a manifest is fetched), as stock t3's `ClaudeDriver.ts` does.
   - `apps/environment/src/provider/cli/acpDriver.ts` sets `setup: { canAuthenticate: true, canInstall: false }` on
     Claude's `ServerProvider` snapshot and attaches `ProviderInstance.auth` (`claudeAuth.ts`) so stock t3's
     `ProviderSettingsPanel.tsx` renders `<ProviderAuthenticationSection>` (`liveProvider.setup?.canAuthenticate`), and

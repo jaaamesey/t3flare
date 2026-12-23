@@ -20,11 +20,13 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { resolveClaudeModelCatalog } from "t3/src/provider/ClaudeModelCatalog.ts";
 import { describe, expect, it } from "vitest";
 
 import * as TestProviderHost from "../../../t3code/packages/provider-testing/src/TestProviderHost.ts";
 import { makeTurnInput } from "t3/src/orchestration-v2/Adapters/AcpAdapter.testkit.ts";
 import { acpFlavor, type AcpFlavorOptions } from "../src/provider/cli/acpDriver.ts";
+import { claudeModelsOf } from "../src/provider/cli/claudeEndpoints.ts";
 import type { AcpCli } from "../src/provider/cli/acpFlavor.ts";
 import { CliSpawn, sessionFor } from "../src/provider/cli/wrapper.ts";
 
@@ -146,7 +148,7 @@ const makeHarness = Effect.fn("makeHarness")(function* (
   cli: AcpCli,
   build: (cwd: string) => Script,
   options: {
-    readonly flavor?: Pick<AcpFlavorOptions, "directSignedIn" | "version">;
+    readonly flavor?: Pick<AcpFlavorOptions, "directSignedIn" | "version" | "claudeCatalog">;
   } = {},
 ) {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -279,9 +281,18 @@ describe("Claude Code's direct ACP model IDs", () => {
     };
   };
 
-  const setup = Effect.fn("setupDirectClaude")(function* (model: string, directCliSignIn: boolean, version?: string) {
+  const setup = Effect.fn("setupDirectClaude")(function* (
+    model: string,
+    directCliSignIn: boolean,
+    version?: string,
+    claudeCatalog?: AcpFlavorOptions["claudeCatalog"],
+  ) {
     const { adapter, instanceId, cwd, agentLog } = yield* makeHarness("claude", script, {
-      flavor: { directSignedIn: () => true, ...(version === undefined ? {} : { version }) },
+      flavor: {
+        directSignedIn: () => true,
+        ...(version === undefined ? {} : { version }),
+        ...(claudeCatalog === undefined ? {} : { claudeCatalog }),
+      },
     });
     const threadId = ThreadId.make("claude-model");
     const providerSessionId = ProviderSessionId.make("claude-model-session");
@@ -344,6 +355,49 @@ describe("Claude Code's direct ACP model IDs", () => {
                 : [],
           ),
         ).toEqual([SONNET, HAIKU, OPUS, "prompt"]);
+      }),
+    ));
+
+  it("offers and accepts a model only t3's live catalog lists, within its Claude Code version", () =>
+    test(
+      Effect.gen(function* () {
+        const model = "claude-live-9-9";
+        const catalog = resolveClaudeModelCatalog({
+          models: [
+            {
+              slug: model,
+              name: "Live",
+              status: "current",
+              capabilities: null,
+              adapter: undefined,
+              profileAdapter: undefined,
+            },
+            {
+              slug: "claude-later-9-9",
+              name: "Later",
+              status: "current",
+              capabilities: null,
+              adapter: { claudeCode: { minVersion: "99.0.0" } },
+              profileAdapter: undefined,
+            },
+          ],
+          defaultChatModel: model,
+        });
+        const offered = claudeModelsOf(undefined, { directSignedIn: true, catalog });
+        expect(offered.map(({ slug, isDefault }) => ({ slug, isDefault }))).toEqual([{ slug: model, isDefault: true }]);
+        expect(claudeModelsOf(undefined, { directSignedIn: true }).map(({ slug }) => slug)).not.toContain(model);
+
+        const bundled = yield* setup(model, true);
+        expect((yield* bundled.open.pipe(Effect.result))._tag).toBe("Failure");
+        const live = yield* setup(model, true, undefined, () => catalog);
+        yield* live.open;
+        expect(
+          live
+            .agentLog()
+            .flatMap(({ received, params }) =>
+              received === "session/set_config_option" && params?.configId === "model" ? [params.value] : [],
+            ),
+        ).toEqual([model]);
       }),
     ));
 

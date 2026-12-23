@@ -17,6 +17,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import { cliMaintenance, cliVersionAdvisory } from "../../updates/cliUpdate.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { buildServerProvider, type ServerProviderPresentation } from "@t3tools/provider-core/server/snapshotProbe";
@@ -35,6 +36,11 @@ import {
 import { collectSessionConfigOptionValues, findModelConfigOption } from "@t3tools/provider-acp/server/runtimeModel";
 import { ACP_SESSION_MODE_OPTION_ID } from "@t3tools/provider-acp/server/sessionConfig";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import {
+  BUNDLED_CLAUDE_MODEL_CATALOG,
+  type ClaudeModelCatalog,
+  resolveClaudeModelCatalog,
+} from "t3/src/provider/ClaudeModelCatalog.ts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -89,6 +95,7 @@ export type AcpCliDriverEnv =
   | FileSystem.FileSystem
   | IdAllocator.IdAllocatorV2
   | McpProviderSessions.McpProviderSessions
+  | ModelCatalog.ModelCatalog
   | ProviderContinuationRequests.ProviderContinuationRequests
   | ProviderHost.ProviderHost
   | SecureRandom.SecureRandom;
@@ -229,7 +236,12 @@ const NEEDS_SETUP: Readonly<Record<AcpCli, string>> = {
 };
 
 /** A Claude Code or OpenCode snapshot: its direct CLI sign-in / endpoints' models, else needing setup (SPI-1176, SPI-1466). */
-export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?: string) =>
+export const snapshotOf = (
+  spec: AcpCliDriverSpec,
+  enabled: boolean,
+  instanceId?: string,
+  claudeCatalog?: ClaudeModelCatalog,
+) =>
   Effect.gen(function* () {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const services = environmentServices();
@@ -249,7 +261,11 @@ export const snapshotOf = (spec: AcpCliDriverSpec, enabled: boolean, instanceId?
     const signIn = cliSignIns?.status(CLAUDE_SIGN_IN_DRIVER, instanceId ?? spec.driver);
     const directSignedIn = signIn?.signedIn === true;
     const hasRelay = claudeEndpoints(endpoints).length > 0;
-    const models = claudeModelsOf(endpoints, { directSignedIn, version: spec.version });
+    const models = claudeModelsOf(endpoints, {
+      directSignedIn,
+      version: spec.version,
+      ...(claudeCatalog === undefined ? {} : { catalog: claudeCatalog }),
+    });
     const readyNote =
       directSignedIn && hasRelay
         ? "Runs Claude Code in the Workspace's Container using your Claude CLI sign-in (direct to Anthropic) or Anthropic Messages Model endpoints; the binary, home, launch arguments and custom models settings are not used."
@@ -296,28 +312,32 @@ export interface AcpFlavorOptions {
   readonly directSignedIn?: () => boolean;
   /** Pinned CLI version (for Claude Code direct model catalog resolution). */
   readonly version?: string;
+  /** t3's Claude model catalog as last read (Claude Code only). Absent: the one bundled at the pin. */
+  readonly claudeCatalog?: () => ClaudeModelCatalog;
   /** Override for recording direct CLI sign-in usage entries (tests); defaults to `environmentServices().usage.record`. */
   readonly recordDirectUsage?: (entries: ReadonlyArray<UsageEntry>) => void;
 }
 
 /**
  * Applies a Claude Code model selection over ACP. Direct Claude CLI sign-in sessions may advertise only family aliases
- * (`sonnet`, `opus`, `haiku`) while accepting exact bundled catalog IDs (`claude-*`), so those catalog IDs are sent
+ * (`sonnet`, `opus`, `haiku`) while accepting exact catalog IDs (`claude-*`), so those catalog IDs are sent
  * with `allowUnlistedValue: true` and judged by `claude-agent-acp`. Relay sessions and non-catalog IDs stay gated to
  * advertised values.
  */
 const applyClaudeModelSelection = (
-  options: Pick<AcpFlavorOptions, "modelEndpoints" | "directSignedIn" | "version">,
+  options: Pick<AcpFlavorOptions, "modelEndpoints" | "directSignedIn" | "version" | "claudeCatalog">,
 ): NonNullable<AcpAdapterFlavor["applyModelSelection"]> =>
   Effect.fn("AcpCliDriver.applyClaudeModelSelection")(function* ({ runtime, startResult, modelSelection }) {
+    const catalog = options.claudeCatalog?.();
     const requestedModel = claudeModelId(modelSelection.model, options.modelEndpoints?.(), {
       directSignedIn: options.directSignedIn?.() === true,
       ...(options.version === undefined ? {} : { version: options.version }),
+      ...(catalog === undefined ? {} : { catalog }),
     });
     if (requestedModel.length === 0) return undefined;
     const session = yield* CliSpawn;
     const allowUnlistedValue =
-      session?.directCliSignIn === true && isClaudeVersionedModel(requestedModel, options.version);
+      session?.directCliSignIn === true && isClaudeVersionedModel(requestedModel, options.version, catalog);
     const modelOption = findModelConfigOption(yield* runtime.getConfigOptions);
     if (modelOption !== undefined) {
       const isListed = collectSessionConfigOptionValues(modelOption).includes(requestedModel);
@@ -400,6 +420,7 @@ export const acpFlavor = (
       ? claudeModelId(selection.model, options.modelEndpoints?.(), {
           directSignedIn: options.directSignedIn?.() === true,
           ...(options.version === undefined ? {} : { version: options.version }),
+          ...(options.claudeCatalog === undefined ? {} : { catalog: options.claudeCatalog() }),
         })
       : opencodeModelId(selection.model, options.modelEndpoints?.()),
   ...options.prompt,
@@ -483,11 +504,13 @@ export const acpInstanceFlavor = (
   fileSystem: FileSystem.FileSystem,
   skills: SkillsAccess,
   instanceId?: ProviderInstanceId,
+  claudeCatalog?: () => ClaudeModelCatalog,
 ): AcpAdapterFlavor =>
   acpFlavor(spec.cli, spec.driver, {
     prompt: acpPromptBuilder(host, fileSystem, spec.cli === "opencode" ? skills : undefined),
     modelEndpoints: () => environmentServices().modelEndpoints?.(),
     ...(spec.version === undefined ? {} : { version: spec.version }),
+    ...(claudeCatalog === undefined ? {} : { claudeCatalog }),
     ...(spec.cli === "claude"
       ? {
           directSignedIn: () =>
@@ -540,14 +563,26 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
   // or OpenCode.
   const maintenance = cliMaintenance(spec.driver, spec.cli);
   const enrichSnapshot = yield* cliVersionAdvisory(maintenance);
+  // Claude's models follow t3's live model manifest, as stock t3's Claude driver's do: t3 fetches it when the picker is
+  // opened and checks every provider again. The adapter accepts exactly the models the last snapshot offered.
+  const modelCatalog = yield* ModelCatalog.ModelCatalog;
+  let claudeCatalog = BUNDLED_CLAUDE_MODEL_CATALOG;
+  const checkedSnapshot = (providerEnabled: boolean) =>
+    Effect.gen(function* () {
+      if (spec.cli === "claude") {
+        yield* modelCatalog.refreshInBackground;
+        claudeCatalog = resolveClaudeModelCatalog(yield* modelCatalog.current(spec.driver));
+      }
+      return stamp(yield* snapshotOf(spec, providerEnabled, instanceId, claudeCatalog));
+    });
   const snapshot = yield* makeManagedServerProvider({
     resolveMaintenance: () => Effect.succeed(maintenance),
     ...(enrichSnapshot === undefined ? {} : { enrichSnapshot }),
     getSettings: settingsSource.getSettings,
     streamSettings: settingsSource.streamSettings,
     haveSettingsChanged: haveProviderSnapshotSettingsChanged,
-    initialSnapshot: (settings) => snapshotOf(spec, settings.provider.enabled, instanceId).pipe(Effect.map(stamp)),
-    checkProvider: Effect.suspend(() => snapshotOf(spec, effective.enabled, instanceId)).pipe(Effect.map(stamp)),
+    initialSnapshot: (settings) => checkedSnapshot(settings.provider.enabled),
+    checkProvider: Effect.suspend(() => checkedSnapshot(effective.enabled)),
   }).pipe(Effect.orDie);
   yield* Effect.forkScoped(snapshot.refresh);
   // SPI-1168, SPI-1169: the model list follows the Model endpoints at once, as Codex's does.
@@ -565,7 +600,14 @@ export const createAcpCliInstance = Effect.fn("AcpCliDriver.create")(function* <
   const adapter = yield* makeAcpAdapter(
     acpAdapterOptions(
       instanceId,
-      acpInstanceFlavor(spec, host, fileSystem, skillsAccess, instanceId),
+      acpInstanceFlavor(
+        spec,
+        host,
+        fileSystem,
+        skillsAccess,
+        instanceId,
+        spec.cli === "claude" ? () => claudeCatalog : undefined,
+      ),
       continuationRequests,
     ),
   ).pipe(Effect.provideService(McpProviderSessions.McpProviderSessions, relayed));
