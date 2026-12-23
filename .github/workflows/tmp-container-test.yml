@@ -1,0 +1,25 @@
+name: Temporary container test
+on:
+  push:
+    branches: [claude/tmp-container-test]
+permissions:
+  contents: read
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [claudeDirectM0, claudeRelay]
+    env:
+      NPM_CONFIG_WORKSPACE_DIR: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-t3code
+      - uses: ./.github/actions/setup
+        with:
+          cache: "false"
+      - run: pnpm --filter @t3flare/environment exec vitest run --config vitest.docker.config.ts test/docker/${{ matrix.test }}.docker.test.ts
