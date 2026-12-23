@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
-// SPI-1466 M0 Docker verification: proves against the pinned `claude` (2.1.331) and `claude-agent-acp` (0.112.0)
+// SPI-1466 M0 Docker verification: proves against the pinned `claude` (2.1.355) and `claude-agent-acp` (0.119.2)
 // binaries in a real Container that:
 // 1. Headless `claude auth login --claudeai` runs without a TTY, emits an Anthropic authorize URL and stdin code
 //    prompt on stdout, and handles stdin code submission cleanly;
@@ -180,7 +180,8 @@ it("verifies headless claude auth login, portable opaque auth files, logout, CLI
       "acp-rpc.mjs",
       {
         cwd: T3_PATH,
-        model: "claude-sonnet-5-5",
+        // The current Sonnet: Claude Code asks Anthropic about any other id, and this network has no way out.
+        model: "claude-sonnet-5-6",
         waitMs: 5_000,
         settleMs: 1_000,
         timeoutMs: 60_000,
